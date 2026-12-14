@@ -11,7 +11,7 @@ from mlflow.exceptions import MlflowException
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, f1_score
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import FeatureUnion, make_pipeline
 
 log = logging.getLogger("baseline")
 
@@ -19,6 +19,7 @@ POLARITY = {"positive": "bullish", "negative": "bearish", "neutral": "neutral"}
 DATA_DIR = Path(os.environ.get("PHRASEBANK_DIR", "data/phrasebank"))
 ALL_AGREE = "Sentences_AllAgree.txt"
 SEVENTYFIVE_AGREE = "Sentences_75Agree.txt"
+SIXTYSIX_AGREE = "Sentences_66Agree.txt"
 TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
 MODEL_NAME = "finance-sentiment"
 REPORT_FILE = Path("stage3-baseline-report.md")
@@ -33,17 +34,29 @@ def load_phrasebank(path: Path) -> list[tuple[str, str]]:
     return rows
 
 
-def train_eval_split(data_dir: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def train_eval_split(
+    data_dir: Path, train_file: str = SEVENTYFIVE_AGREE
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     eval_rows = load_phrasebank(data_dir / ALL_AGREE)
     held_out = {t for t, _ in eval_rows}
-    train_rows = [r for r in load_phrasebank(data_dir / SEVENTYFIVE_AGREE) if r[0] not in held_out]
+    train_rows = [r for r in load_phrasebank(data_dir / train_file) if r[0] not in held_out]
     return train_rows, eval_rows
 
 
 def build_model():
     return make_pipeline(
-        TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True),
-        LogisticRegression(max_iter=1000, class_weight="balanced"),
+        FeatureUnion(
+            [
+                ("word", TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)),
+                (
+                    "char",
+                    TfidfVectorizer(
+                        analyzer="char_wb", ngram_range=(3, 5), min_df=3, sublinear_tf=True
+                    ),
+                ),
+            ]
+        ),
+        LogisticRegression(C=8.0, max_iter=1000, class_weight="balanced"),
     )
 
 
@@ -71,16 +84,20 @@ def run(data_dir: Path = DATA_DIR) -> float:
 
 
 def track(model, train_rows, eval_rows, metrics) -> None:
-    tfidf = model.named_steps["tfidfvectorizer"]
+    features = dict(model.named_steps["featureunion"].transformer_list)
+    word, char = features["word"], features["char"]
     clf = model.named_steps["logisticregression"]
     mlflow.set_tracking_uri(TRACKING_URI)
     mlflow.set_experiment(MODEL_NAME)
     with mlflow.start_run(run_name="baseline-tfidf-logreg") as active:
         mlflow.log_params(
             {
-                "ngram_range": tfidf.ngram_range,
-                "min_df": tfidf.min_df,
-                "sublinear_tf": tfidf.sublinear_tf,
+                "word_ngram_range": word.ngram_range,
+                "word_min_df": word.min_df,
+                "char_ngram_range": char.ngram_range,
+                "char_min_df": char.min_df,
+                "sublinear_tf": word.sublinear_tf,
+                "C": clf.C,
                 "max_iter": clf.max_iter,
                 "class_weight": clf.class_weight,
                 "n_train": len(train_rows),

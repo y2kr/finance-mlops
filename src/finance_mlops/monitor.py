@@ -196,9 +196,10 @@ def monitor(conn, data_dir: Path = DATA_DIR, limit: int = LIMIT, model=None) -> 
         import mlflow
 
         from finance_mlops.baseline import MODEL_NAME, TRACKING_URI
+        from finance_mlops.serve import load_registered_model
 
         mlflow.set_tracking_uri(TRACKING_URI)
-        model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@champion")
+        model = load_registered_model(f"models:/{MODEL_NAME}@champion")
     reference = reference_frame(data_dir, model)
     drift = evidently_drift(reference, current)
     performance = confidence_performance(reference, current)

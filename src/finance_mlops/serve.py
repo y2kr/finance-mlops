@@ -43,6 +43,21 @@ except ImportError:
     REQUESTS = PREDICTIONS = None
 
 
+def load_registered_model(uri: str):
+    import mlflow
+
+    with suppress(Exception):
+        return mlflow.sklearn.load_model(uri)
+    with suppress(Exception):
+        import torch
+
+        device = 0 if torch.cuda.is_available() else -1
+        return mlflow.transformers.load_model(
+            uri, device=device, top_k=None, batch_size=32, truncation=True, max_length=128
+        )
+    return mlflow.pyfunc.load_model(uri)
+
+
 class Registry:
     def __init__(self):
         self._state = (None, None)
@@ -61,13 +76,7 @@ class Registry:
         version = str(MlflowClient().get_model_version_by_alias(MODEL_NAME, ALIAS).version)
         if version == self.state[1]:
             return False
-        uri = f"models:/{MODEL_NAME}@{ALIAS}"
-        with suppress(Exception):
-            model = mlflow.sklearn.load_model(uri)
-            with self._lock:
-                self._state = (model, version)
-            return True
-        model = mlflow.pyfunc.load_model(uri)
+        model = load_registered_model(f"models:/{MODEL_NAME}@{ALIAS}")
         with self._lock:
             self._state = (model, version)
         return True
@@ -80,6 +89,8 @@ class Registry:
 
 
 registry = Registry()
+_db_lock = threading.Lock()
+_db_conn = None
 
 
 def parse_headlines(data) -> list[str]:
@@ -95,12 +106,15 @@ def parse_headlines(data) -> list[str]:
 
 def rows_for_output(raw, labels=LABELS) -> list[dict[str, float]]:
     if hasattr(raw, "to_dict"):
-        return raw.to_dict("records")
+        raw = raw.to_dict("records")
     out = []
     for row in raw:
-        if isinstance(row, dict):
+        if isinstance(row, list) and row and isinstance(row[0], dict):
+            scores = {item["label"]: float(item["score"]) for item in row}
+            out.append({k: scores.get(k, 0.0) for k in labels})
+        elif isinstance(row, dict):
             if "label" in row and "score" in row:
-                out.append({k: (row["score"] if k == row["label"] else 0.0) for k in labels})
+                out.append({k: (float(row["score"]) if k == row["label"] else 0.0) for k in labels})
             else:
                 out.append({k: float(row[k]) for k in row if k in labels})
         elif isinstance(row, str):
@@ -114,7 +128,9 @@ def probabilities(model, headlines: list[str]) -> list[dict[str, float]]:
     if hasattr(model, "predict_proba"):
         labels = tuple(getattr(model, "classes_", LABELS))
         return rows_for_output(model.predict_proba(headlines), labels)
-    return rows_for_output(model.predict(headlines))
+    if hasattr(model, "predict"):
+        return rows_for_output(model.predict(headlines))
+    return rows_for_output(model(headlines))
 
 
 def predict_payload(data, state=None) -> dict:
@@ -143,10 +159,20 @@ def predict_payload(data, state=None) -> dict:
     return {"predictions": predictions}
 
 
-def log_predictions(predictions: list[dict]) -> None:
-    import json
-
+def _db_connection():
+    global _db_conn
     import psycopg
+
+    if _db_conn is None or _db_conn.closed:
+        _db_conn = psycopg.connect(DB_URL)
+        _db_conn.execute(SCHEMA)
+        _db_conn.commit()
+    return _db_conn
+
+
+def log_predictions(predictions: list[dict]) -> None:
+    global _db_conn
+    import json
 
     rows = [
         {
@@ -158,11 +184,21 @@ def log_predictions(predictions: list[dict]) -> None:
         }
         for p in predictions
     ]
-    with psycopg.connect(DB_URL) as conn:
-        conn.execute(SCHEMA)
-        with conn.cursor() as cursor:
-            cursor.executemany(INSERT, rows)
-        conn.commit()
+    with _db_lock:
+        for attempt in range(2):
+            try:
+                conn = _db_connection()
+                with conn.cursor() as cursor:
+                    cursor.executemany(INSERT, rows)
+                conn.commit()
+                return
+            except Exception:
+                with suppress(Exception):
+                    if _db_conn is not None:
+                        _db_conn.close()
+                _db_conn = None
+                if attempt:
+                    raise
 
 
 def start() -> None:

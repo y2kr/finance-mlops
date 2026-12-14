@@ -109,7 +109,16 @@ def register(model, train, evaluation, metrics) -> bool:
         mlflow.log_params(
             {"n_train": len(train), "n_eval": len(evaluation), "weak_confidence": MIN_CONFIDENCE}
         )
-        mlflow.log_metrics({"macro_f1": metrics["macro_f1"], "bearish_f1": metrics["bearish_f1"]})
+        scores = metrics["scores"]
+        mlflow.log_metrics(
+            {
+                "macro_f1": metrics["macro_f1"],
+                "bearish_f1": metrics["bearish_f1"],
+                "bullish_f1": scores["bullish"]["f1-score"],
+                "neutral_f1": scores["neutral"]["f1-score"],
+                "accuracy": scores["accuracy"],
+            }
+        )
         mlflow.log_text(metrics["report"], "classification_report.txt")
         mlflow.sklearn.log_model(model, name="model")
         uri = f"runs:/{active.info.run_id}/model"

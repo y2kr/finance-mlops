@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -93,10 +94,12 @@ def rows_for_ticker(ticker: str) -> list[dict]:
 
 def ingest(conn) -> int:
     conn.execute(SCHEMA)
-    inserted = 0
-    for ticker in read_tickers(TICKERS_FILE):
-        for row in rows_for_ticker(ticker):
-            inserted += conn.execute(INSERT, row).rowcount
+    tickers = read_tickers(TICKERS_FILE)
+    if not tickers:
+        return 0
+    with ThreadPoolExecutor(max_workers=min(8, len(tickers))) as pool:
+        batches = list(pool.map(rows_for_ticker, tickers))
+    inserted = sum(conn.execute(INSERT, row).rowcount for batch in batches for row in batch)
     conn.commit()
     return inserted
 
